@@ -1,0 +1,1621 @@
+name: Build BtAutoConnect APK
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    env:
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+      ANDROID_HOME: /usr/local/lib/android/sdk
+    steps:
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Init SDK + local.properties
+        run: |
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          SDKMGR="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ -x "$SDKMGR" ]; then
+            yes | "$SDKMGR" --licenses > /dev/null 2>&1 || true
+            "$SDKMGR" "platforms;android-34" "build-tools;34.0.0" > /dev/null 2>&1 || true
+          fi
+          echo "platforms dir:"; ls "$ANDROID_HOME/platforms" || true
+
+      - name: Generate project files
+        run: |
+          mkdir -p "$(dirname settings.gradle)"
+          cat > settings.gradle <<'BTEOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          rootProject.name = "BtAutoConnect"
+          include ':app'
+          
+          BTEOF
+          
+          mkdir -p "$(dirname build.gradle)"
+          cat > build.gradle <<'BTEOF'
+          buildscript {
+              repositories { google(); mavenCentral() }
+              dependencies { classpath 'com.android.tools.build:gradle:8.2.2' }
+          }
+          allprojects { repositories { google(); mavenCentral() } }
+          task clean(type: Delete) { delete rootProject.buildDir }
+          
+          BTEOF
+          
+          mkdir -p "$(dirname gradle.properties)"
+          cat > gradle.properties <<'BTEOF'
+          org.gradle.jvmargs=-Xmx2048m
+          android.useAndroidX=false
+          android.nonTransitiveRClass=true
+          
+          BTEOF
+          
+          mkdir -p "$(dirname app/build.gradle)"
+          cat > app/build.gradle <<'BTEOF'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'com.rorykosanke.btautoconnect'
+              compileSdk 34
+              defaultConfig {
+                  applicationId "com.rorykosanke.btautoconnect"
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName "1.0"
+              }
+              signingConfigs {
+                  debug {
+                      storeFile file('../debug.keystore')
+                      storePassword 'android'
+                      keyAlias 'androiddebugkey'
+                      keyPassword 'android'
+                  }
+              }
+              buildTypes {
+                  release { minifyEnabled false; signingConfig signingConfigs.debug }
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+              lint { abortOnError false; checkReleaseBuilds false }
+          }
+          
+          BTEOF
+          
+          mkdir -p "$(dirname app/src/main/AndroidManifest.xml)"
+          cat > app/src/main/AndroidManifest.xml <<'BTEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+              <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
+              <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />
+              <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+              <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+              <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" android:maxSdkVersion="30" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+              <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+              <uses-permission android:name="android.permission.WAKE_LOCK" />
+              <application android:allowBackup="true" android:label="@string/app_name" android:theme="@style/AppTheme">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".BtConnectService" android:exported="false" android:foregroundServiceType="connectedDevice" />
+
+                  <!-- v8.4 关键：清单注册，服务被杀/锁屏 Doze 也能收到蓝牙事件自动改道 -->
+                  <receiver android:name=".BtEventReceiver" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.bluetooth.device.action.ACL_CONNECTED" />
+                          <action android:name="android.bluetooth.device.action.ACL_DISCONNECTED" />
+                          <action android:name="android.bluetooth.headset.profile.action.CONNECTION_STATE_CHANGED" />
+                          <action android:name="android.bluetooth.headset.action.AUDIO_STATE_CHANGED" />
+                          <action android:name="android.media.ACTION_SCO_AUDIO_STATE_UPDATED" />
+                          <!-- v8.7 关键：清单级监听来电/接通，扛住 ColorOS 杀后台；进程内PhoneStateListener被杀就没了 -->
+                          <action android:name="android.intent.action.PHONE_STATE" />
+                          <action android:name="android.intent.action.HEADSET_PLUG" />
+                          <action android:name="com.rorykosanke.btautoconnect.AUTO_ROUTE" />
+                          <action android:name="com.rorykosanke.btautoconnect.HEARTBEAT" />
+                      </intent-filter>
+                  </receiver>
+
+                  <receiver android:name=".BootReceiver" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED" />
+                          <action android:name="android.intent.action.LOCKED_BOOT_COMPLETED" />
+                          <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                      </intent-filter>
+                  </receiver>
+              </application>
+          </manifest>
+          BTEOF
+          
+          mkdir -p "$(dirname app/src/main/res/values/strings.xml)"
+          cat > app/src/main/res/values/strings.xml <<'BTEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">蓝牙守护</string>
+          </resources>
+          
+          BTEOF
+          
+          mkdir -p "$(dirname app/src/main/res/values/styles.xml)"
+          cat > app/src/main/res/values/styles.xml <<'BTEOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources><style name="AppTheme" parent="@android:style/Theme.Material.Light.NoActionBar" /></resources>
+          
+          BTEOF
+          
+          mkdir -p "$(dirname app/src/main/java/com/rorykosanke/btautoconnect/BtConnector.java)"
+          cat > app/src/main/java/com/rorykosanke/btautoconnect/BtConnector.java <<'BTEOF'
+          package com.rorykosanke.btautoconnect;
+          
+          import android.bluetooth.BluetoothAdapter;
+          import android.bluetooth.BluetoothDevice;
+          import android.bluetooth.BluetoothHeadset;
+          import android.bluetooth.BluetoothProfile;
+          import android.content.Context;
+          import android.os.ParcelUuid;
+          import android.util.Log;
+          
+          
+          /** 只读蓝牙设备信息：检测服务类型/连接状态。绝不主动搜索、连接、断开任何设备；BT001 由系统自己连接。 */
+          public final class BtConnector {
+              private static final String TAG = "BtConnector";
+              // INPUT_DEVICE(HID) 是隐藏 profile，公开 SDK 无此常量，改用数值 4
+              private static final int PROFILE_INPUT_DEVICE = 4;
+          
+              // 常见蓝牙服务 UUID 前缀
+              private static final String UUID_HID = "00001124-0000-1000-8000-00805f9b34fb"; // 输入设备（按键/遥控器，不占电话）
+              private static final String UUID_HFP = "0000111e-0000-1000-8000-00805f9b34fb"; // 免提/通话音频（会占电话）
+              private static final String UUID_HSP = "00001108-0000-1000-8000-00805f9b34fb"; // 耳机/通话音频
+              private static final String UUID_A2DP = "0000110a-0000-1000-8000-00805f9b34fb"; // 媒体音频
+          
+              private static BluetoothHeadset headset;
+              private static BluetoothProfile inputDevice;
+              private static boolean inited = false;
+          
+              private static final BluetoothProfile.ServiceListener listener = new BluetoothProfile.ServiceListener() {
+                  @Override public void onServiceConnected(int profile, BluetoothProfile proxy) {
+                      if (profile == BluetoothProfile.HEADSET) headset = (BluetoothHeadset) proxy;
+                      if (profile == PROFILE_INPUT_DEVICE) inputDevice = proxy;
+                  }
+                  @Override public void onServiceDisconnected(int profile) {
+                      if (profile == BluetoothProfile.HEADSET) headset = null;
+                      if (profile == PROFILE_INPUT_DEVICE) inputDevice = null;
+                  }
+              };
+          
+              public static synchronized void init(Context ctx) {
+                  BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+                  if (adapter == null) return;
+                  try {
+                      if (!inited) {
+                          adapter.getProfileProxy(ctx.getApplicationContext(), listener, BluetoothProfile.HEADSET);
+                          adapter.getProfileProxy(ctx.getApplicationContext(), listener, PROFILE_INPUT_DEVICE);
+                          inited = true;
+                      }
+                  } catch (Exception e) {
+                      Log.w(TAG, "init failed", e);
+                  }
+              }
+          
+              /** 设备支持哪些服务（用于判断它是不是 HFP 免提按键） */
+              public static String describeProfiles(BluetoothDevice d) {
+                  try {
+                      ParcelUuid[] uuids = d.getUuids();
+                      if (uuids == null || uuids.length == 0) return "未读取到服务(可能未连接过)";
+                      boolean hid = false, hfp = false, hsp = false, a2dp = false;
+                      for (ParcelUuid u : uuids) {
+                          String s = u.getUuid().toString().toLowerCase();
+                          if (s.startsWith(UUID_HID)) hid = true;
+                          if (s.startsWith(UUID_HFP)) hfp = true;
+                          if (s.startsWith(UUID_HSP)) hsp = true;
+                          if (s.startsWith(UUID_A2DP)) a2dp = true;
+                      }
+                      StringBuilder sb = new StringBuilder();
+                      if (hid) sb.append("输入设备(HID) ");
+                      if (hfp) sb.append("通话音频(HFP) ");
+                      if (hsp) sb.append("耳机(HSP) ");
+                      if (a2dp) sb.append("媒体音频(A2DP) ");
+                      if (sb.length() == 0) sb.append("其他服务 ");
+                      return sb.toString();
+                  } catch (Exception e) {
+                      return "读取失败: " + e.getMessage();
+                  }
+              }
+          
+              public static boolean supports(BluetoothDevice d, String uuidPrefix) {
+                  try {
+                      ParcelUuid[] uuids = d.getUuids();
+                      if (uuids == null) return false;
+                      for (ParcelUuid u : uuids) {
+                          if (u.getUuid().toString().toLowerCase().startsWith(uuidPrefix)) return true;
+                      }
+                  } catch (Exception ignored) {
+                  }
+                  return false;
+              }
+          
+
+          
+              public static boolean isConnected(BluetoothDevice device) {
+                  try {
+                      if (inputDevice != null && inputDevice.getConnectionState(device) == BluetoothProfile.STATE_CONNECTED) return true;
+                      if (headset != null && headset.getConnectionState(device) == BluetoothProfile.STATE_CONNECTED) return true;
+                  } catch (Exception ignored) {
+                  }
+                  return false;
+              }
+          }
+          
+          BTEOF
+          
+          mkdir -p "$(dirname app/src/main/java/com/rorykosanke/btautoconnect/AudioRouter.java)"
+          cat > app/src/main/java/com/rorykosanke/btautoconnect/AudioRouter.java <<'BTEOF'
+          package com.rorykosanke.btautoconnect;
+          
+          import android.bluetooth.BluetoothAdapter;
+          import android.bluetooth.BluetoothDevice;
+          import android.bluetooth.BluetoothHeadset;
+          import android.bluetooth.BluetoothProfile;
+          import android.content.Context;
+          import android.content.SharedPreferences;
+          import android.media.AudioDeviceInfo;
+          import android.media.AudioManager;
+          import android.os.Build;
+          import android.util.Log;
+          
+          import java.lang.reflect.Method;
+          import java.util.List;
+          import java.util.Locale;
+          import java.util.Set;
+          
+          /**
+           * 通话音频路由工具（v10.5 · 代理死锁修复 + 指定名称 + 双蓝牙门控 + 成功即停）。
+           *
+           * 铁律（全程不变）：
+           *   0) 不扫描(startDiscovery)、不搜索、不主动连接、不断开任何蓝牙设备；
+           *      BT001 的 HID/HFP 连接完全由系统自己完成，App 只读状态 + 改通话音频路由。
+           *
+           * 关键事实：
+           *   1) Android 把蓝牙「通话音频」(HFP/SCO) 设备显示成地址 00:00:00:00:00:00（占位），拿不到真实 MAC。
+           *   2) 实测这台机器 getProductName() 返回 PKS110（手机型号），按它区分 BT001/56s 无效。
+           *   3) 单纯 setCommunicationDevice(蓝牙通话) 只切"通道类别"，不决定通道背后接哪只 HFP；
+           *      必须先用隐藏 API 把【56s 设为活跃 HFP 设备】，否则后连的 BT001 会抢走通道。
+           *   4) ColorOS 上 getRemoteDevice(mac) 凭字符串构造设备会被拒（is not a valid Bluetooth address），
+           *      所以设备对象一律从 getBondedDevices() 已配对列表里取。
+           *
+           * v10.5 关键修复（「必须打开蓝牙守护才能切到 56s」）：
+           *   旧版 getProfileProxy 只尝试一次，headsetBindTried 一旦置 true 就再也不重绑；
+           *   若绑定时 HFP 服务还没就绪（BT001 断电/系统 HFP 重建中），onServiceConnected 永不回调，
+           *   onServiceDisconnected 也不会来复位 → headsetProxy 永久为 null，setActiveDevice 一直
+           *   『HFP代理未就绪』，只有重开 App/服务重新 init() 才恢复。
+           *   修法：代理可随时 closeProfileProxy + 重新 getProfileProxy（公开 API），绑定超时/失败即重绑；
+           *   每次事件先确认代理就绪，失败立即刷新重绑；诊断可见代理状态与绑定次数。
+           *
+           * v10.4 保留：指定蓝牙名称优先识别、双蓝牙同时在线门控、成功即停（8秒去重/失败仅补1次）。
+           */
+          public final class AudioRouter {
+              private static final String TAG = "AudioRouter";
+          
+              /** 系统给蓝牙 SCO 设备的占位地址 */
+              public static final String SCO_MAC = "00:00:00:00:00:00";
+              /** 按键设备 BT001 的 MAC（兜底）：永不作为通话输出 */
+              private static final String BT001_MAC_FALLBACK = "45:41:7e:02:0c:73";
+              /** 按键设备 BT001 的名称（兜底） */
+              private static final String BT001_NAME_FALLBACK = "BT001";
+              /** 通话耳机 KG-M56s 的 MAC（兜底） */
+              private static final String HS_MAC_FALLBACK = "41:42:d0:c6:4a:ee";
+              /** 通话耳机 KG-M56s 的名称（兜底） */
+              private static final String HS_NAME_FALLBACK = "KG-M56s";
+          
+              private static AudioManager am;
+              private static String keyMac = "";
+              private static String keyName = "";
+              private static BluetoothAdapter btAdapter;
+              private static BluetoothHeadset headsetProxy;
+              private static final BluetoothProfile.ServiceListener proxyListener = new BluetoothProfile.ServiceListener() {
+                  @Override public void onServiceConnected(int profile, BluetoothProfile proxy) {
+                      if (profile == BluetoothProfile.HEADSET && proxy instanceof BluetoothHeadset) {
+                          headsetProxy = (BluetoothHeadset) proxy;
+                          bindInFlight = false;
+                          bindOkTime = System.currentTimeMillis();
+                          Log.i(TAG, "HFP proxy connected (bindCount=" + bindCount + ")");
+                      }
+                  }
+                  @Override public void onServiceDisconnected(int profile) {
+                      if (profile == BluetoothProfile.HEADSET) {
+                          headsetProxy = null;
+                          bindInFlight = false;
+                          lastFocusSuccess = false;
+                          Log.i(TAG, "HFP proxy disconnected, will rebind");
+                      }
+                  }
+              };
+              private static boolean bindInFlight = false;
+              private static long bindAttemptTime = 0;
+              private static long bindOkTime = 0;
+              private static int bindCount = 0;
+              private static Context appCtx;
+              private static String lastFocusInfo = "未执行";
+              private static String lastGateInfo = "未判定";
+              private static String lastFocusMac = "";
+              private static long lastFocusTime = 0;
+              private static boolean lastFocusSuccess = false;
+              /** null=未知(放行)；true=BT001 已连；false=BT001 已明确断开 */
+              private static Boolean keyConnectedState = null;
+          
+              public static String getLastFocusInfo() { return lastFocusInfo; }
+              public static String getLastGateInfo() { return lastGateInfo; }
+              public static boolean isFocusOk() { return lastFocusSuccess; }
+              public static boolean isProxyReady() { return headsetProxy != null; }
+              public static void onKeyAcl(boolean connected) { keyConnectedState = connected; }
+          
+              /** 供诊断显示：HFP 代理是否已就绪、绑定过几次 */
+              public static String getProxyInfo() {
+                  long now = System.currentTimeMillis();
+                  if (headsetProxy != null) {
+                      long age = Math.max(0, (now - bindOkTime) / 1000L);
+                      return "已就绪(绑定" + bindCount + "次," + age + "秒前)";
+                  }
+                  if (bindInFlight) {
+                      long wait = Math.max(0, (now - bindAttemptTime) / 1000L);
+                      return "绑定中(第" + bindCount + "次,已等" + wait + "秒)";
+                  }
+                  return "未就绪(已尝试" + bindCount + "次,可强制重绑)";
+              }
+          
+              public static void init(Context ctx) {
+                  if (am == null) am = (AudioManager) ctx.getSystemService(Context.AUDIO_SERVICE);
+                  try {
+                      SharedPreferences p = ctx.getSharedPreferences("bt", Context.MODE_PRIVATE);
+                      if (keyMac.isEmpty()) {
+                          String m = p.getString("mac", "");
+                          if (m != null && !m.isEmpty()) keyMac = m.toLowerCase(Locale.ROOT);
+                      }
+                      if (keyName.isEmpty()) {
+                          String n = p.getString("name", "");
+                          if (n != null && !n.isEmpty()) keyName = n;
+                      }
+                  } catch (Throwable ignored) {}
+                  if (btAdapter == null) {
+                      try { btAdapter = BluetoothAdapter.getDefaultAdapter(); } catch (Throwable ignored) {}
+                  }
+                  if (appCtx == null) appCtx = ctx.getApplicationContext();
+                  bindHeadsetProxy(false);
+              }
+          
+              /**
+               * v10.5：按需绑定 / 强制重绑 HFP 代理。
+               * force=true 时先 closeProfileProxy 清理旧代理，再重新 getProfileProxy；
+               * 1.5 秒内的重复绑定请求合并，避免风暴。
+               */
+              public static synchronized void bindHeadsetProxy(boolean force) {
+                  if (btAdapter == null || appCtx == null) return;
+                  long now = System.currentTimeMillis();
+                  if (force && headsetProxy != null) {
+                      try { btAdapter.closeProfileProxy(BluetoothProfile.HEADSET, headsetProxy); }
+                      catch (Throwable t) { Log.w(TAG, "closeProfileProxy failed", t); }
+                      headsetProxy = null;
+                      bindInFlight = false;
+                      lastFocusSuccess = false;
+                  }
+                  if (headsetProxy != null) return;
+                  if (bindInFlight && now - bindAttemptTime < 1500L) return;
+                  bindInFlight = true;
+                  bindAttemptTime = now;
+                  bindCount++;
+                  try {
+                      btAdapter.getProfileProxy(appCtx, proxyListener, BluetoothProfile.HEADSET);
+                  } catch (Throwable t) {
+                      bindInFlight = false;
+                      Log.w(TAG, "bind HFP proxy failed", t);
+                  }
+              }
+          
+              /** 外部（事件到达/改道失败）调用：强制刷新代理，解决绑定一次就永久失效 */
+              public static void refreshProxy() { bindHeadsetProxy(true); }
+          
+              private static String lower(String s) { return s == null ? "" : s.toLowerCase(Locale.ROOT); }
+          
+              private static String shortMsg(Throwable t) {
+                  String m = t == null ? "" : t.getMessage();
+                  if (m == null || m.isEmpty()) m = t == null ? "" : t.getClass().getSimpleName();
+                  return m.length() > 60 ? m.substring(0, 60) : m;
+              }
+          
+              @SuppressWarnings("deprecation")
+              private static String getIdSafe(AudioDeviceInfo d) {
+                  if (Build.VERSION.SDK_INT < 23) return "";
+                  try { return String.valueOf(d.getId()); } catch (Throwable t) { return ""; }
+              }
+          
+              /** 归一化 MAC：只保留 0-9a-f，去掉冒号/空格/零宽字符/全角符号等一切干扰 */
+              private static String normHex(String s) {
+                  if (s == null) return "";
+                  StringBuilder b = new StringBuilder();
+                  for (int i = 0; i < s.length(); i++) {
+                      char c = s.charAt(i);
+                      if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) b.append(c);
+                  }
+                  return b.toString().toLowerCase(Locale.ROOT);
+              }
+          
+              /** 归一化名称：去空白、统一小写，兼容「KG-M56s」「KG M56s」等写法 */
+              private static String normName(String s) {
+                  if (s == null) return "";
+                  StringBuilder b = new StringBuilder();
+                  String u = lower(s);
+                  for (int i = 0; i < u.length(); i++) {
+                      char c = u.charAt(i);
+                      if (!Character.isWhitespace(c) && c != '-' && c != '_') b.append(c);
+                  }
+                  return b.toString();
+              }
+          
+              private static String safeAddr(BluetoothDevice d) {
+                  try { return d == null ? "" : d.getAddress(); } catch (Throwable t) { return ""; }
+              }
+          
+              private static String safeName(BluetoothDevice d) {
+                  try { return d == null ? "" : d.getName(); } catch (Throwable t) { return ""; }
+              }
+          
+              /** 按「用户指定名称」或「归一化 MAC」判断某设备是不是目标设备 */
+              private static boolean matches(BluetoothDevice d, String mac, String name) {
+                  if (d == null) return false;
+                  String hex = normHex(mac);
+                  String want = normName(name);
+                  if (!hex.isEmpty() && hex.equals(normHex(safeAddr(d)))) return true;
+                  String got = normName(safeName(d));
+                  if (!want.isEmpty() && !got.isEmpty()) {
+                      if (got.equals(want)) return true;
+                      if (want.length() >= 3 && got.contains(want)) return true;
+                      if (got.length() >= 3 && want.contains(got)) return true;
+                  }
+                  return false;
+              }
+          
+              /** 是否按键设备 BT001（按界面填的名称优先，MAC 兜底） */
+              public static boolean isKeyDevice(BluetoothDevice d, String mac, String name) {
+                  String km = (mac == null || mac.trim().isEmpty()) ? BT001_MAC_FALLBACK : mac;
+                  String kn = (name == null || name.trim().isEmpty()) ? BT001_NAME_FALLBACK : name;
+                  return matches(d, km, kn);
+              }
+          
+              /** 是否通话耳机 56s（按界面填的名称优先，MAC 兜底） */
+              public static boolean isHeadsetDevice(BluetoothDevice d, String mac, String name) {
+                  String hm = (mac == null || mac.trim().isEmpty()) ? HS_MAC_FALLBACK : mac;
+                  String hn = (name == null || name.trim().isEmpty()) ? HS_NAME_FALLBACK : name;
+                  return matches(d, hm, hn);
+              }
+          
+              /**
+               * 双蓝牙门控：只在「56s 的 HFP 在线」且「BT001 未明确断开」时才改道。
+               * 耳机没连 / 001 已明确断开 → 跳过，彻底避免无意义的反复搜索与改道。
+               * 代理尚未就绪 → 强制重绑并放行一次，让后续事件/补刀完成时序覆盖。
+               */
+              public static boolean shouldRoute(String hsMac, String hsName, String keyMacArg, String keyNameArg) {
+                  if (headsetProxy == null) bindHeadsetProxy(true);
+                  if (headsetProxy == null) {
+                      lastGateInfo = "HFP代理重绑中(放行一次) " + getProxyInfo();
+                      return true;
+                  }
+                  List<BluetoothDevice> connected;
+                  try { connected = headsetProxy.getConnectedDevices(); }
+                  catch (Throwable t) {
+                      lastGateInfo = "读取已连HFP失败(刷新重绑并放行一次):" + shortMsg(t);
+                      bindHeadsetProxy(true);
+                      return true;
+                  }
+                  boolean hsOn = false, keyOnHfp = false;
+                  if (connected != null) {
+                      for (BluetoothDevice d : connected) {
+                          if (isHeadsetDevice(d, hsMac, hsName)) hsOn = true;
+                          if (isKeyDevice(d, keyMacArg, keyNameArg)) keyOnHfp = true;
+                      }
+                  }
+                  if (keyOnHfp) keyConnectedState = Boolean.TRUE;
+                  if (!hsOn) {
+                      lastGateInfo = "跳过：56s 的 HFP 未在线（系统蓝牙里先连好耳机）";
+                      return false;
+                  }
+                  if (Boolean.FALSE.equals(keyConnectedState)) {
+                      lastGateInfo = "跳过：BT001 已断开，只剩 56s 无需改道";
+                      return false;
+                  }
+                  lastGateInfo = "双设备就绪：56s HFP在线，BT001 " + (keyOnHfp ? "HFP在线" : "已连/状态未知")
+                          + " → 执行改道";
+                  return true;
+              }
+          
+              /** 列出已配对蓝牙设备的真实 MAC + 名称（诊断核对） */
+              public static String listBondedDevices() {
+                  if (btAdapter == null) return "无蓝牙适配器";
+                  StringBuilder sb = new StringBuilder();
+                  try {
+                      Set<BluetoothDevice> bonded = btAdapter.getBondedDevices();
+                      if (bonded == null || bonded.isEmpty()) return "（无已配对设备）";
+                      for (BluetoothDevice d : bonded) {
+                          String addr = safeAddr(d), nm = safeName(d);
+                          sb.append(nm == null || nm.isEmpty() ? "未知设备" : nm).append(" | ").append(addr).append("\n");
+                      }
+                  } catch (Throwable t) { sb.append("读取失败:").append(t.getMessage()); }
+                  return sb.toString();
+              }
+          
+              /**
+               * 从已配对设备列表里找 56s 的真实 BluetoothDevice 对象。
+               * 优先级：用户【指定名称】精确 > 归一化 MAC 精确 > 指定名称包含 > 旧兜底(56/m56)。
+               * 永不返回 BT001（按名称或 MAC 排除）。
+               */
+              private static BluetoothDevice findHeadsetDevice(String mac, String name) {
+                  if (btAdapter == null) return null;
+                  Set<BluetoothDevice> bonded;
+                  try { bonded = btAdapter.getBondedDevices(); }
+                  catch (Throwable t) { Log.w(TAG, "getBondedDevices failed", t); return null; }
+                  if (bonded == null) return null;
+          
+                  String hex = normHex(mac);
+                  String want = normName(name);
+                  BluetoothDevice nameExact = null, macMatch = null, namePart = null, fallback = null;
+                  for (BluetoothDevice d : bonded) {
+                      String addr = safeAddr(d), nm = safeName(d);
+                      if (isKeyDevice(d, keyMac.isEmpty() ? BT001_MAC_FALLBACK : keyMac,
+                              keyName.isEmpty() ? BT001_NAME_FALLBACK : keyName)) continue;
+                      String got = normName(nm);
+                      if (!want.isEmpty() && !got.isEmpty()) {
+                          if (got.equals(want)) nameExact = d;
+                          else if (want.length() >= 3 && got.contains(want)) namePart = d;
+                      }
+                      if (!hex.isEmpty() && hex.equals(normHex(addr))) macMatch = d;
+                      String low = lower(nm);
+                      if ((low.contains("56") || low.contains("m56")) && !low.contains("bt001")) fallback = d;
+                  }
+                  if (nameExact != null) return nameExact;
+                  if (macMatch != null) return macMatch;
+                  if (namePart != null) return namePart;
+                  return fallback;
+              }
+          
+              /**
+               * 把 56s 设为【活跃 HFP 设备】—— 决定 SCO 通道背后接哪只耳机（关键一步）。
+               * 主方案 BluetoothHeadset.setActiveDevice(56s)，失败才用 Adapter.setActiveDevice 兜底。
+               */
+              public static String focusHeadset(String mac, String name) {
+                  String hsMac = lower(mac);
+                  if (hsMac.isEmpty()) hsMac = HS_MAC_FALLBACK;
+                  String hsName = (name == null || name.trim().isEmpty()) ? HS_NAME_FALLBACK : name;
+                  if (btAdapter == null) {
+                      lastFocusInfo = "无蓝牙适配器";
+                      return lastFocusInfo;
+                  }
+                  BluetoothDevice dev = findHeadsetDevice(hsMac, hsName);
+                  if (dev == null) {
+                      lastFocusInfo = "未找到56s：配对列表无匹配（请确认耳机已配对，或填准确设备名 KG-M56s）";
+                      Log.w(TAG, lastFocusInfo);
+                      return lastFocusInfo;
+                  }
+          
+                  // v10.5：代理未就绪 / 上次失败 → 强制重绑；成功锁定后 8 秒内跳过重复
+                  if (headsetProxy == null || !lastFocusSuccess) bindHeadsetProxy(true);
+                  String hsKey = lower(normHex(hsMac) + "|" + normName(hsName));
+                  long nowMs = System.currentTimeMillis();
+                  if (lastFocusSuccess && hsKey.equalsIgnoreCase(lastFocusMac) && nowMs - lastFocusTime < 8000L) {
+                      lastFocusInfo = "已锁定(8秒内跳过重复) " + safeName(dev);
+                      return lastFocusInfo;
+                  }
+                  lastFocusMac = hsKey;
+                  lastFocusTime = nowMs;
+                  lastFocusSuccess = false;
+          
+                  StringBuilder log = new StringBuilder();
+                  boolean ok = false;
+                  if (headsetProxy != null) {
+                      try {
+                          Method m = BluetoothHeadset.class.getMethod("setActiveDevice", BluetoothDevice.class);
+                          Object r = m.invoke(headsetProxy, dev);
+                          log.append("Headset.setActiveDevice=").append(r);
+                          ok = Boolean.TRUE.equals(r);
+                      } catch (Throwable t) {
+                          log.append("Headset法失败:").append(shortMsg(t));
+                          // 调用失败很可能是旧代理失效，立即解绑重绑供下次事件/补刀使用
+                          bindHeadsetProxy(true);
+                      }
+                  } else {
+                      log.append("HFP代理未就绪(已强制重绑,#").append(bindCount).append(")");
+                  }
+                  if (!ok) {
+                      try {
+                          Method m2 = BluetoothAdapter.class.getMethod("setActiveDevice", BluetoothDevice.class, int.class);
+                          Object r2 = m2.invoke(btAdapter, dev, BluetoothProfile.HEADSET);
+                          log.append("; Adapter.setActiveDevice=").append(r2);
+                          ok = Boolean.TRUE.equals(r2);
+                      } catch (Throwable t) {
+                          log.append("; Adapter法失败:").append(shortMsg(t));
+                      }
+                  }
+                  lastFocusSuccess = ok;
+                  lastFocusInfo = log.toString();
+                  Log.i(TAG, "focusHeadset name=" + safeName(dev) + " addr=" + safeAddr(dev) + " -> " + lastFocusInfo);
+                  return lastFocusInfo;
+              }
+          
+              /** 列出当前所有可用于通话的设备（含地址/id/产品名），用于调试核对 */
+              public static String listCommunicationDevices() {
+                  if (am == null) return "音频服务未就绪";
+                  StringBuilder sb = new StringBuilder();
+                  try {
+                      for (AudioDeviceInfo d : am.getAvailableCommunicationDevices()) {
+                          sb.append(typeName(d.getType()))
+                                  .append(" | addr=").append(d.getAddress())
+                                  .append(" | id=").append(getIdSafe(d))
+                                  .append(" | name=").append(d.getProductName() == null ? "" : d.getProductName())
+                                  .append("\n");
+                      }
+                      if (sb.length() == 0) sb.append("（暂无可用通话设备，请确认耳机已连上）");
+                  } catch (Throwable t) {
+                      sb.append("读取失败: ").append(t.getMessage());
+                  }
+                  return sb.toString();
+              }
+          
+              /** 当前正在使用的通话设备描述 */
+              public static String currentDevice() {
+                  if (am == null || Build.VERSION.SDK_INT < 31) return "不支持读取";
+                  try {
+                      AudioDeviceInfo d = am.getCommunicationDevice();
+                      if (d == null) return "系统默认";
+                      return typeName(d.getType()) + " | addr=" + d.getAddress() + " | id=" + getIdSafe(d);
+                  } catch (Throwable t) {
+                      return "读取失败";
+                  }
+              }
+          
+              /** 当前通话设备是否已经是蓝牙 SCO */
+              public static boolean isOnSco() {
+                  if (am == null || Build.VERSION.SDK_INT < 31) return false;
+                  try {
+                      AudioDeviceInfo d = am.getCommunicationDevice();
+                      return d != null && d.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_SCO;
+                  } catch (Throwable t) {
+                      return false;
+                  }
+              }
+          
+              /** 兼容旧签名 */
+              public static boolean routeTo(String mac) { return routeTo(mac, ""); }
+          
+              /**
+               * 把通话音频锁到 56s：先设活跃 HFP 设备(56s)，再切蓝牙通话 SCO 通道。
+               * @param mac  56s 的 MAC（可留空，按名称找）
+               * @param name 56s 的指定名称（如 KG-M56s，优先匹配）
+               */
+              public static boolean routeTo(String mac, String name) {
+                  if (am == null || Build.VERSION.SDK_INT < 31) return false;
+                  focusHeadset(mac, name);
+                  try {
+                      String hsHex = lower(normHex(mac));
+                      String kmHex = lower(normHex(keyMac.isEmpty() ? BT001_MAC_FALLBACK : keyMac));
+                      String kmName = normName(keyName.isEmpty() ? BT001_NAME_FALLBACK : keyName);
+                      String hsName = normName(name);
+          
+                      AudioDeviceInfo best = null;
+                      int bestScore = -1;
+                      for (AudioDeviceInfo d : am.getAvailableCommunicationDevices()) {
+                          if (d.getType() != AudioDeviceInfo.TYPE_BLUETOOTH_SCO) continue;
+                          String addr = lower(d.getAddress());
+                          String id = getIdSafe(d);
+                          String prod = lower(String.valueOf(d.getProductName()));
+                          String addrHex = lower(normHex(addr));
+                          String idHex = lower(normHex(id));
+                          String prodName = normName(prod);
+          
+                          // 永不把电话声音送到按键设备 BT001
+                          if ((!kmHex.isEmpty() && (addrHex.contains(kmHex) || idHex.contains(kmHex)))
+                                  || (!kmName.isEmpty() && prodName.contains(kmName))) {
+                              Log.i(TAG, "skip BT001 SCO addr=" + addr + " id=" + id);
+                              continue;
+                          }
+          
+                          int score = 0;
+                          if (!hsHex.isEmpty() && (addrHex.contains(hsHex) || idHex.contains(hsHex))) score = 100;
+                          else if (SCO_MAC.equalsIgnoreCase(addr)) score = 50;
+                          else score = 10;
+                          if (!hsName.isEmpty() && prodName.contains(hsName)) score += 20;
+                          else if (prod.contains("56") || prod.contains("m56")) score += 20;
+          
+                          Log.i(TAG, "SCO候选 addr=" + addr + " id=" + id + " name=" + prod + " score=" + score);
+                          if (score > bestScore) { bestScore = score; best = d; }
+                      }
+          
+                      if (best != null) {
+                          boolean ok = am.setCommunicationDevice(best);
+                          if (!ok) {
+                              try {
+                                  am.clearCommunicationDevice();
+                                  ok = am.setCommunicationDevice(best);
+                              } catch (Throwable t2) { Log.w(TAG, "retry route failed", t2); }
+                          }
+                          Log.i(TAG, "routeTo SCO addr=" + best.getAddress() + " id=" + getIdSafe(best)
+                                  + " -> " + ok + " current=" + currentDevice());
+                          return ok;
+                      }
+                      Log.w(TAG, "no usable SCO (BT001 excluded)");
+                  } catch (Throwable t) {
+                      Log.w(TAG, "routeTo failed", t);
+                  }
+                  return false;
+              }
+          
+              /** 恢复系统默认通话路由 */
+              public static void clear() {
+                  if (am == null || Build.VERSION.SDK_INT < 31) return;
+                  try { am.clearCommunicationDevice(); }
+                  catch (Throwable t) { Log.w(TAG, "clear failed", t); }
+              }
+          
+              private static String typeName(int t) {
+                  if (t == AudioDeviceInfo.TYPE_BLUETOOTH_SCO) return "蓝牙通话";
+                  if (t == AudioDeviceInfo.TYPE_BUILTIN_EARPIECE) return "听筒";
+                  if (t == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) return "扬声器";
+                  if (t == AudioDeviceInfo.TYPE_WIRED_HEADSET) return "有线耳机";
+                  if (t == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP) return "蓝牙媒体";
+                  return "类型" + t;
+              }
+          }
+          
+          BTEOF
+          
+          mkdir -p "$(dirname app/src/main/java/com/rorykosanke/btautoconnect/BtConnectService.java)"
+          cat > app/src/main/java/com/rorykosanke/btautoconnect/BtConnectService.java <<'BTEOF'
+          package com.rorykosanke.btautoconnect;
+          
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.app.Service;
+          import android.bluetooth.BluetoothDevice;
+          import android.bluetooth.BluetoothHeadset;
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.IntentFilter;
+          import android.media.AudioManager;
+          import android.os.Build;
+          import android.os.IBinder;
+          import android.telephony.PhoneStateListener;
+          import android.telephony.TelephonyManager;
+          import android.util.Log;
+          
+          /**
+           * v10.5 后台守护：前台保活 + 通话状态显示 + 动态注册 BtEventReceiver。
+           *
+           * 为什么 v10.5 要加动态注册（解决「必须打开蓝牙守护才能切到 56s」）：
+           *   ColorOS 在进程长期后台/锁屏时可能拦截发给清单接收器的隐式蓝牙广播，
+           *   而前台服务进程内动态注册的接收器优先级更高、能稳定收到；
+           *   且动态注册与清单注册【都指向同一个 BtEventReceiver.onReceive()】，
+           *   配合类内 600ms 同 action 去重 + 双蓝牙门控 + 8 秒成功去重，不会刷屏、不会多改道。
+           *
+           * 本服务自身仍不调用 AudioRouter.routeTo()，改道唯一入口仍是 BtEventReceiver。
+           */
+          public class BtConnectService extends Service {
+              private static final String TAG = "BtSvc";
+          
+              private boolean phoneListening = false;
+              private boolean inCall = false;
+              private boolean receiverRegistered = false;
+          
+              public static boolean isRunning() { return INSTANCE != null; }
+              public static boolean isReceiverRegistered() {
+                  return INSTANCE != null && INSTANCE.receiverRegistered;
+              }
+              private static BtConnectService INSTANCE;
+          
+              // 只更新通知状态，不改道（改道统一由 BtEventReceiver 负责）
+              private final PhoneStateListener phoneListener = new PhoneStateListener() {
+                  @Override public void onCallStateChanged(int state, String number) {
+                      if (state == TelephonyManager.CALL_STATE_IDLE) {
+                          if (inCall) {
+                              inCall = false;
+                              update("通话结束 · BT001 按键全程可用；56s 保持通话输出");
+                          }
+                      } else {
+                          inCall = true;
+                          update("通话中 · BT001 按键可用，声音走 56s");
+                      }
+                  }
+              };
+          
+              // 直接复用唯一入口 BtEventReceiver，不新写改道逻辑
+              private final BroadcastReceiver eventReceiver = new BtEventReceiver();
+          
+              @Override public void onCreate() {
+                  super.onCreate();
+                  INSTANCE = this;
+                  createChannel();
+                  startForeground(1, notification("后台守护已启动，BT001 按键保持连接…"));
+                  AudioRouter.init(getApplicationContext());
+                  registerPhoneListener();
+                  registerEventReceiver();
+              }
+          
+              @Override public int onStartCommand(Intent intent, int flags, int startId) {
+                  AudioRouter.init(getApplicationContext());
+                  registerEventReceiver();
+                  return START_STICKY;
+              }
+          
+              /** 前台服务内动态注册：扛 ColorOS 对清单广播的后台限流 */
+              private void registerEventReceiver() {
+                  if (receiverRegistered) return;
+                  IntentFilter f = new IntentFilter();
+                  f.addAction(BluetoothDevice.ACTION_ACL_CONNECTED);
+                  f.addAction(BluetoothDevice.ACTION_ACL_DISCONNECTED);
+                  f.addAction(BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED);
+                  f.addAction(BluetoothHeadset.ACTION_AUDIO_STATE_CHANGED);
+                  f.addAction(AudioManager.ACTION_SCO_AUDIO_STATE_UPDATED);
+                  f.addAction(TelephonyManager.ACTION_PHONE_STATE_CHANGED);
+                  f.addAction(BtEventReceiver.ACTION_AUTO_ROUTE);
+                  try {
+                      // Android 14 动态注册系统广播必须显式声明 EXPORTED/NOT_EXPORTED
+                      if (Build.VERSION.SDK_INT >= 33)
+                          registerReceiver(eventReceiver, f, Context.RECEIVER_EXPORTED);
+                      else registerReceiver(eventReceiver, f);
+                      receiverRegistered = true;
+                      Log.i(TAG, "dynamic BtEventReceiver registered");
+                  } catch (Exception e) {
+                      Log.w(TAG, "register eventReceiver failed", e);
+                  }
+              }
+          
+              private void registerPhoneListener() {
+                  if (phoneListening || !hasPhonePerm()) return;
+                  try {
+                      TelephonyManager tm = (TelephonyManager) getSystemService(Context.TELEPHONY_SERVICE);
+                      if (tm != null) {
+                          tm.listen(phoneListener, PhoneStateListener.LISTEN_CALL_STATE);
+                          phoneListening = true;
+                      }
+                  } catch (Exception e) { Log.w(TAG, "phone listen failed", e); }
+              }
+          
+              private boolean hasPhonePerm() {
+                  if (Build.VERSION.SDK_INT >= 31) {
+                      return checkSelfPermission(android.Manifest.permission.READ_PHONE_STATE)
+                              == android.content.pm.PackageManager.PERMISSION_GRANTED;
+                  }
+                  return true;
+              }
+          
+              private void createChannel() {
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      NotificationChannel ch = new NotificationChannel("bt", "蓝牙守护", NotificationManager.IMPORTANCE_LOW);
+                      NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+                      if (nm != null) nm.createNotificationChannel(ch);
+                  }
+              }
+          
+              @SuppressWarnings("deprecation")
+              private Notification notification(String text) {
+                  PendingIntent pi = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class),
+                          PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+                  Notification.Builder b = Build.VERSION.SDK_INT >= 26
+                          ? new Notification.Builder(this, "bt") : new Notification.Builder(this);
+                  return b.setContentTitle("蓝牙守护（按键不断线）")
+                          .setContentText(text)
+                          .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
+                          .setContentIntent(pi)
+                          .build();
+              }
+          
+              private void update(String text) {
+                  try {
+                      NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+                      if (nm != null) nm.notify(1, notification(text));
+                  } catch (Exception ignored) {
+                  }
+              }
+          
+              @Override public IBinder onBind(Intent intent) { return null; }
+          
+              @Override public void onDestroy() {
+                  INSTANCE = null;
+                  if (receiverRegistered) {
+                      try { unregisterReceiver(eventReceiver); }
+                      catch (Exception ignored) {}
+                      receiverRegistered = false;
+                  }
+                  try {
+                      TelephonyManager tm = (TelephonyManager) getSystemService(Context.TELEPHONY_SERVICE);
+                      if (tm != null) tm.listen(phoneListener, PhoneStateListener.LISTEN_NONE);
+                  } catch (Exception ignored) {
+                  }
+                  super.onDestroy();
+              }
+          }
+          
+          BTEOF
+          
+          mkdir -p "$(dirname app/src/main/java/com/rorykosanke/btautoconnect/BtEventReceiver.java)"
+          cat > app/src/main/java/com/rorykosanke/btautoconnect/BtEventReceiver.java <<'BTEOF'
+          package com.rorykosanke.btautoconnect;
+          
+          import android.app.AlarmManager;
+          import android.app.PendingIntent;
+          import android.bluetooth.BluetoothDevice;
+          import android.bluetooth.BluetoothHeadset;
+          import android.bluetooth.BluetoothProfile;
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.os.Build;
+          import android.os.PowerManager;
+          import android.telephony.TelephonyManager;
+          import android.util.Log;
+          
+          /**
+           * v10.5 广播入口 —— 改道【唯一入口】（清单注册 + 前台服务动态注册共用本类）。
+           *
+           * 用户要求：「不要一直重复搜索自动连会卡的」+「必须打开蓝牙守护才能切到56s」：
+           *   1) 零搜索、零连接、零断开：App 不扫描不连设备，BT001 与 56s 全由系统自己连；
+           *   2) 指定名称识别：按界面填的「设备名」（如 KG-M56s / BT001）优先识别，MAC 兜底；
+           *   3) 双蓝牙门控 + 成功即停：只在「56s HFP 在线且 BT001 未明确断开」时改道；
+           *      成功锁定后 8 秒内不再重复，失败才排 1 次 1.5 秒补刀（补刀不自排、无心跳链）；
+           *   4) v10.5：清单+动态可能同时收到同一广播 → 600ms 内相同 action 去重；
+           *      代理未就绪/改道失败时强制 closeProfileProxy + 重绑，解决「不开 App 就永久不就绪」。
+           */
+          public class BtEventReceiver extends BroadcastReceiver {
+              public static final String ACTION_AUTO_ROUTE = "com.rorykosanke.btautoconnect.AUTO_ROUTE";
+              public static final String ACTION_HEARTBEAT = "com.rorykosanke.btautoconnect.HEARTBEAT";
+              private static final String TAG = "BtEvt";
+              private static String lastSeenAction = "";
+              private static long lastSeenMs = 0;
+          
+              @Override public void onReceive(Context c, Intent i) {
+                  String action = i == null ? null : i.getAction();
+                  if (action == null) return;
+                  // 清单注册 + 前台服务动态注册会收到同一条广播：600ms 内同 action 只处理一次
+                  long now = System.currentTimeMillis();
+                  synchronized (BtEventReceiver.class) {
+                      if (action.equals(lastSeenAction) && now - lastSeenMs < 600L) return;
+                      lastSeenAction = action;
+                      lastSeenMs = now;
+                  }
+                  SharedPreferences p = c.getSharedPreferences("bt", Context.MODE_PRIVATE);
+                  if (!p.getBoolean("auto", false)) return;   // 没开「后台守护」就不动
+          
+                  // 短暂持锁，保证锁屏时同步改道能跑完
+                  PowerManager.WakeLock wl = null;
+                  try {
+                      PowerManager pm = (PowerManager) c.getSystemService(Context.POWER_SERVICE);
+                      if (pm != null) {
+                          wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "bt:autoroute");
+                          wl.acquire(3000);
+                      }
+                  } catch (Exception ignored) {}
+          
+                  // 补刀闹钟 / 开机：只改一次，不再排新闹钟（彻底断掉刷屏链）
+                  if (ACTION_AUTO_ROUTE.equals(action) || ACTION_HEARTBEAT.equals(action)) {
+                      tryRoute(c, p, "补刀/开机");
+                      return;
+                  }
+          
+                  // 来电/接通：立即改 1 次，失败才补 1 次
+                  if (TelephonyManager.ACTION_PHONE_STATE_CHANGED.equals(action)) {
+                      String st = i.getStringExtra(TelephonyManager.EXTRA_STATE);
+                      if (TelephonyManager.EXTRA_STATE_RINGING.equals(st)
+                              || TelephonyManager.EXTRA_STATE_OFFHOOK.equals(st)) {
+                          Log.i(TAG, "PHONE_STATE " + st);
+                          noteTrigger(c, "来电:" + st);
+                          tryRoute(c, p, "来电:" + st);
+                      }
+                      return;
+                  }
+          
+                  String keyMac = p.getString("mac", "");
+                  String keyName = p.getString("name", "");
+                  String hsMac = p.getString("hsmac", "");
+                  String hsName = p.getString("hsname", "");
+          
+                  if (BluetoothDevice.ACTION_ACL_CONNECTED.equals(action)) {
+                      BluetoothDevice dev = getDevice(i);
+                      if (dev == null) return;
+                      boolean isKey = AudioRouter.isKeyDevice(dev, keyMac, keyName);
+                      boolean isHs = AudioRouter.isHeadsetDevice(dev, hsMac, hsName);
+                      if (isKey) AudioRouter.onKeyAcl(true);
+                      if (isKey || isHs) {
+                          Log.i(TAG, "ACL_CONNECTED " + (isKey ? "BT001" : "56s"));
+                          noteTrigger(c, "连接:" + (isKey ? "BT001" : "56s"));
+                          tryRoute(c, p, "连接:" + (isKey ? "BT001" : "56s"));
+                      }
+                      return;
+                  }
+          
+                  if (BluetoothDevice.ACTION_ACL_DISCONNECTED.equals(action)) {
+                      BluetoothDevice dev = getDevice(i);
+                      if (dev != null && AudioRouter.isKeyDevice(dev, keyMac, keyName)) {
+                          AudioRouter.onKeyAcl(false);   // 001 已断，只剩 56s 时后续事件直接跳过
+                          Log.i(TAG, "ACL_DISCONNECTED BT001");
+                      }
+                      return;   // 断开事件不改道，避免无意义折腾
+                  }
+          
+                  if (BluetoothHeadset.ACTION_CONNECTION_STATE_CHANGED.equals(action)) {
+                      if (i.getIntExtra(BluetoothHeadset.EXTRA_STATE, -1) == BluetoothProfile.STATE_CONNECTED) {
+                          Log.i(TAG, "HFP CONNECTED");
+                          noteTrigger(c, "HFP连接");
+                          tryRoute(c, p, "HFP连接");
+                      }
+                      return;
+                  }
+          
+                  if (BluetoothHeadset.ACTION_AUDIO_STATE_CHANGED.equals(action)) {
+                      if (i.getIntExtra(BluetoothHeadset.EXTRA_STATE, -1) == BluetoothHeadset.STATE_AUDIO_CONNECTED) {
+                          Log.i(TAG, "SCO AUDIO CONNECTED");
+                          noteTrigger(c, "SCO连上");
+                          tryRoute(c, p, "SCO连上");
+                      }
+                  }
+              }
+          
+              private static BluetoothDevice getDevice(Intent i) {
+                  try {
+                      if (Build.VERSION.SDK_INT >= 33)
+                          return i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice.class);
+                      return i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
+                  } catch (Throwable t) { return null; }
+              }
+          
+              /** 双蓝牙门控 + 成功即停：门控不通过直接跳过；改道失败才排 1 次 1.5 秒补刀 */
+              private static void tryRoute(Context c, SharedPreferences p, String why) {
+                  String hsMac = p.getString("hsmac", "");
+                  String hsName = p.getString("hsname", "");
+                  String keyMac = p.getString("mac", "");
+                  String keyName = p.getString("name", "");
+                  AudioRouter.init(c.getApplicationContext());
+                  if (!AudioRouter.shouldRoute(hsMac, hsName, keyMac, keyName)) {
+                      noteSkip(c, AudioRouter.getLastGateInfo());
+                      if (!AudioRouter.isProxyReady()) AudioRouter.refreshProxy();
+                      return;
+                  }
+                  boolean ok = AudioRouter.routeTo(hsMac, hsName);
+                  noteRoute(c, ok);
+                  if (!ok || !AudioRouter.isFocusOk()) {
+                      AudioRouter.refreshProxy();   // v10.5：旧代理失效立即解绑重绑，不等重开 App
+                      schedule(c, 21, 1500L);       // 仅失败时补 1 次，覆盖代理异步绑定/SCO 建立时机
+                  }
+              }
+          
+              private static void schedule(Context c, int code, long delay) {
+                  try {
+                      Intent pi = new Intent(c, BtEventReceiver.class);
+                      pi.setAction(ACTION_AUTO_ROUTE);
+                      PendingIntent sender = PendingIntent.getBroadcast(c, code, pi,
+                              PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+                      AlarmManager am = (AlarmManager) c.getSystemService(Context.ALARM_SERVICE);
+                      if (am == null) return;
+                      long at = System.currentTimeMillis() + delay;
+                      if (Build.VERSION.SDK_INT >= 23)
+                          am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, at, sender);
+                      else am.setExact(AlarmManager.RTC_WAKEUP, at, sender);
+                  } catch (Exception e) { Log.w(TAG, "schedule failed", e); }
+              }
+          
+              /** 诊断计数，供界面显示「自动触发 / 门控跳过 / 实际改道」次数 */
+              public static void noteTrigger(Context c, String action) {
+                  SharedPreferences p = c.getSharedPreferences("bt", Context.MODE_PRIVATE);
+                  p.edit().putLong("lastTrigger", System.currentTimeMillis())
+                          .putString("lastAction", action)
+                          .putInt("triggerCount", p.getInt("triggerCount", 0) + 1).apply();
+              }
+          
+              public static void noteSkip(Context c, String reason) {
+                  SharedPreferences p = c.getSharedPreferences("bt", Context.MODE_PRIVATE);
+                  p.edit().putString("lastGate", reason == null ? "门控跳过" : reason)
+                          .putInt("skipCount", p.getInt("skipCount", 0) + 1).apply();
+              }
+          
+              public static void noteRoute(Context c, boolean ok) {
+                  SharedPreferences p = c.getSharedPreferences("bt", Context.MODE_PRIVATE);
+                  p.edit().putLong("lastRoute", System.currentTimeMillis())
+                          .putString("lastRouteOk", ok ? "成功" : "失败")
+                          .putString("lastGate", AudioRouter.getLastGateInfo())
+                          .putInt("totalRouteCount", p.getInt("totalRouteCount", 0) + 1).apply();
+              }
+          }
+          
+          BTEOF
+          
+          mkdir -p "$(dirname app/src/main/java/com/rorykosanke/btautoconnect/BootReceiver.java)"
+          cat > app/src/main/java/com/rorykosanke/btautoconnect/BootReceiver.java <<'BTEOF'
+          package com.rorykosanke.btautoconnect;
+          
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.os.Build;
+          
+          /** 开机/升级后按用户开关自动拉起服务，并发一次启动检查（不形成心跳链） */
+          public class BootReceiver extends BroadcastReceiver {
+              @Override public void onReceive(Context c, Intent intent) {
+                  SharedPreferences p = c.getSharedPreferences("bt", Context.MODE_PRIVATE);
+                  if (!p.getBoolean("auto", false)) return;
+                  Intent s = new Intent(c, BtConnectService.class);
+                  try {
+                      if (Build.VERSION.SDK_INT >= 26) c.startForegroundService(s);
+                      else c.startService(s);
+                  } catch (Exception ignored) {
+                  }
+                  // 直接给清单接收器发心跳，启动 AlarmManager 自愈链（不依赖服务能否后台启动）
+                  try {
+                      Intent h = new Intent(c, BtEventReceiver.class);
+                      h.setAction(BtEventReceiver.ACTION_HEARTBEAT);
+                      c.sendBroadcast(h);
+                  } catch (Exception ignored) {
+                  }
+              }
+          }
+          
+          
+          BTEOF
+          
+          mkdir -p "$(dirname app/src/main/java/com/rorykosanke/btautoconnect/MainActivity.java)"
+          cat > app/src/main/java/com/rorykosanke/btautoconnect/MainActivity.java <<'BTEOF'
+          package com.rorykosanke.btautoconnect;
+          
+          import android.Manifest;
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.bluetooth.BluetoothAdapter;
+          import android.bluetooth.BluetoothDevice;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.content.SharedPreferences;
+          import android.content.pm.PackageManager;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.PowerManager;
+          import android.provider.Settings;
+          import android.view.Gravity;
+          import android.view.View;
+          import android.view.ViewGroup;
+          import android.widget.Button;
+          import android.widget.EditText;
+          import android.widget.LinearLayout;
+          import android.widget.ScrollView;
+          import android.widget.Switch;
+          import android.widget.TextView;
+          import android.widget.Toast;
+          
+          import java.text.SimpleDateFormat;
+          import java.util.ArrayList;
+          import java.util.Date;
+          import java.util.List;
+          import java.util.Locale;
+          import java.util.Set;
+          
+          public class MainActivity extends Activity {
+              private static final int REQ = 1;
+              private SharedPreferences prefs;
+              private EditText macEdit;
+              private EditText nameEdit;
+              private EditText hsMacEdit;
+              private EditText hsNameEdit;
+              private TextView statusTv;
+              private Switch autoSwitch;
+          
+              @Override protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  prefs = getSharedPreferences("bt", MODE_PRIVATE);
+          
+                  ScrollView root = new ScrollView(this);
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setPadding(40, 40, 40, 40);
+                  root.addView(box, new ViewGroup.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+          
+                  TextView title = new TextView(this);
+                title.setText("蓝牙守护 · 代理自愈+动态接收器版 v10.5");
+                  title.setTextSize(22);
+                  title.setGravity(Gravity.CENTER);
+                  title.setPadding(0, 0, 0, 24);
+                  box.addView(title);
+          
+                  TextView intro = new TextView(this);
+                  intro.setText("核心：BT001 的按键(HID)由系统自己连接，全程保持，用来按接电话，绝不断开。\n" +
+                          "v10.5 专门解决「必须打开蓝牙守护才能切到 56s」：\n" +
+                          "① HFP 代理死锁修复：旧版 getProfileProxy 只尝试一次，绑定时若 HFP 服务未就绪" +
+                          "（001 断电/系统重建中）就永久失效，必须重开 App 才恢复。" +
+                          "现在失败立即 closeProfileProxy + 重绑，每次事件先确认代理就绪；\n" +
+                          "② 前台服务内动态注册接收器：清单广播被 ColorOS 后台限流时仍能收到蓝牙事件，" +
+                          "与清单注册共用同一入口 + 600ms 同广播去重，不刷屏；\n" +
+                          "③ 保留 v10.4 全部收敛：零搜索/零连接/零断开、指定设备名优先识别、" +
+                          "双蓝牙同时在线才改道、成功锁定后 8 秒跳过重复、失败才补 1 次 1.5 秒。\n" +
+                          "请务必保持『后台守护』开着（关了就完全不改道）。");
+                  intro.setTextSize(13);
+                  intro.setPadding(0, 0, 0, 12);
+                  box.addView(intro);
+          
+                  // ---- 按键设备 BT001 ----
+                  box.addView(label("【按键设备 BT001】MAC（用来按接电话，绝不断开）"));
+                  macEdit = new EditText(this);
+                  macEdit.setHint("例: 00:11:22:33:44:55");
+                  macEdit.setText(prefs.getString("mac", ""));
+                  box.addView(full(macEdit));
+          
+                  nameEdit = new EditText(this);
+                  nameEdit.setHint("指定设备名(优先识别)，例: BT001");
+                  nameEdit.setText(prefs.getString("name", ""));
+                  box.addView(full(nameEdit));
+          
+                  Button pickKey = new Button(this);
+                  pickKey.setText("选择按键设备（BT001）");
+                  pickKey.setOnClickListener(v -> showPicker(false));
+                  box.addView(full(pickKey));
+          
+                  // ---- 通话耳机 KG-M56s ----
+                  box.addView(label("【通话耳机 KG-M56s】MAC（电话声音走它）"));
+                  hsMacEdit = new EditText(this);
+                  hsMacEdit.setHint("例: 11:22:33:44:55:66");
+                  hsMacEdit.setText(prefs.getString("hsmac", ""));
+                  box.addView(full(hsMacEdit));
+          
+                  hsNameEdit = new EditText(this);
+                  hsNameEdit.setHint("指定设备名(优先识别)，例: KG-M56s");
+                  hsNameEdit.setText(prefs.getString("hsname", ""));
+                  box.addView(full(hsNameEdit));
+          
+                  Button pickHs = new Button(this);
+                  pickHs.setText("选择通话耳机（KG-M56s）");
+                  pickHs.setOnClickListener(v -> showPicker(true));
+                  box.addView(full(pickHs));
+          
+                  Button save = new Button(this);
+                  save.setText("保存设置");
+                  save.setOnClickListener(v -> { save(); toast("已保存"); });
+                  box.addView(full(save));
+          
+                  autoSwitch = new Switch(this);
+                  autoSwitch.setText("开机自启 + 后台常驻（必须开）");
+                  autoSwitch.setChecked(prefs.getBoolean("auto", false));
+                  autoSwitch.setOnCheckedChangeListener((button, on) -> {
+                      prefs.edit().putBoolean("auto", on).apply();
+                      if (on) startSvc(); else stopSvc();
+                  });
+                  box.addView(full(autoSwitch));
+          
+                  Button perm = new Button(this);
+                  perm.setText("授权 / 电池优化白名单");
+                  perm.setOnClickListener(v -> requestAll());
+                  box.addView(full(perm));
+          
+                  Button testRoute = new Button(this);
+                  testRoute.setText("测试：把电话声音改道到耳机");
+                  testRoute.setOnClickListener(v -> testRoute());
+                  box.addView(full(testRoute));
+          
+                  Button testClear = new Button(this);
+                  testClear.setText("测试：恢复默认音频路由");
+                  testClear.setOnClickListener(v -> testClear());
+                  box.addView(full(testClear));
+          
+                  Button listDev = new Button(this);
+                  listDev.setText("查看可用通话设备（核对 MAC）");
+                  listDev.setOnClickListener(v -> listDevices());
+                  box.addView(full(listDev));
+          
+                  Button listBonded = new Button(this);
+                  listBonded.setText("查看已配对设备（核对名称）");
+                  listBonded.setOnClickListener(v -> listBonded());
+                  box.addView(full(listBonded));
+          
+                  Button diag = new Button(this);
+                  diag.setText("诊断：自动改道是否触发过");
+                  diag.setOnClickListener(v -> showDiag());
+                  box.addView(full(diag));
+          
+                  TextView hint = new TextView(this);
+                  hint.setText("使用步骤：\n" +
+                          "1. 系统蓝牙里先手动连好 BT001 和 KG-M56s 两个设备（App 不搜索、不自动连）。\n" +
+                          "2. 用两个「选择…」按钮分别选中，或填准确【设备名】+ MAC → 保存。\n" +
+                          "   名称优先：只要名字填对（如 KG-M56s），MAC 填错/被系统隐藏也能认出。\n" +
+                          "3. 打开「开机自启 + 后台常驻」，点「授权 / 电池优化白名单」——务必允许「读取电话状态」。\n" +
+                          "4. OPPO 额外：自启动、关联启动、锁定后台、忽略电池优化。\n\n" +
+                          "验证：BT001 按键一直能按；打电话声音走耳机不外放；BT001 断连重连后自动恢复。\n" +
+                          "若仍不自动：点「诊断：自动改道是否触发过」，看事件次数/门控跳过原因。\n" +
+                          "说明：蓝牙通话设备地址固定显示 00:00:00:00:00:00，这是系统占位地址，属正常，\n" +
+                          "App 已把它当作 56s 的通话输出自动改道，不需要手工填这个地址。");
+                  hint.setPadding(0, 24, 0, 0);
+                  hint.setTextSize(13);
+                  box.addView(hint);
+          
+                  statusTv = new TextView(this);
+                  statusTv.setTextSize(15);
+                  statusTv.setPadding(0, 30, 0, 0);
+                  box.addView(statusTv);
+          
+                  setContentView(root);
+                  requestPermsOnly();
+                  AudioRouter.init(getApplicationContext());
+                  // 打开 App 时若守护开关是开的但服务被 ColorOS 杀了，静默拉起，不必手动重开开关
+                  if (prefs.getBoolean("auto", false) && !BtConnectService.isRunning()) {
+                      try {
+                          Intent i = new Intent(this, BtConnectService.class);
+                          if (Build.VERSION.SDK_INT >= 26) startForegroundService(i);
+                          else startService(i);
+                      } catch (Exception ignored) {}
+                  }
+                  refresh();
+              }
+          
+              private TextView label(String s) {
+                  TextView t = new TextView(this);
+                  t.setText(s);
+                  return t;
+              }
+          
+              private View full(View v) {
+                  LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                          ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                  lp.topMargin = 12;
+                  v.setLayoutParams(lp);
+                  return v;
+              }
+          
+              /** 归一化 MAC：只留 0-9A-F，重排成 XX:XX:XX:XX:XX:XX，去掉隐藏字符/全角冒号 */
+              private static String normMac(String s) {
+                  if (s == null) return "";
+                  StringBuilder b = new StringBuilder();
+                  String u = s.toUpperCase(Locale.ROOT);
+                  for (int i = 0; i < u.length(); i++) {
+                      char c = u.charAt(i);
+                      if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F')) b.append(c);
+                  }
+                  String h = b.toString();
+                  if (h.length() != 12) return s.trim().toUpperCase(Locale.ROOT); // 无法归一化就原样保留
+                  return h.substring(0,2) + ":" + h.substring(2,4) + ":" + h.substring(4,6) + ":"
+                          + h.substring(6,8) + ":" + h.substring(8,10) + ":" + h.substring(10,12);
+              }
+          
+              private void save() {
+                  prefs.edit()
+                          .putString("mac", normMac(macEdit.getText().toString()))
+                          .putString("name", nameEdit.getText().toString().trim())
+                          .putString("hsmac", normMac(hsMacEdit.getText().toString()))
+                          .putString("hsname", hsNameEdit.getText().toString().trim())
+                          .apply();
+              }
+          
+              private void showPicker(final boolean forHeadset) {
+                  if (!hasPerm()) { requestPermsOnly(); return; }
+                  BluetoothAdapter adapter = BluetoothAdapter.getDefaultAdapter();
+                  if (adapter == null) { toast("本机无蓝牙"); return; }
+                  Set<BluetoothDevice> set;
+                  try { set = adapter.getBondedDevices(); }
+                  catch (Exception e) { set = new java.util.HashSet<>(); }
+                  final List<BluetoothDevice> devs = new ArrayList<>(set);
+                  if (devs.isEmpty()) { toast("没有已配对设备，请先在系统蓝牙里配对 BT001 和耳机"); return; }
+                  String[] items = new String[devs.size()];
+                  for (int i = 0; i < devs.size(); i++) {
+                      BluetoothDevice d = devs.get(i);
+                      String nm = "";
+                      try { nm = d.getName(); } catch (Exception ignored) {}
+                      items[i] = (nm == null || nm.isEmpty() ? "未知设备" : nm) + "   " + d.getAddress()
+                              + "\n      " + BtConnector.describeProfiles(d);
+                  }
+                  new AlertDialog.Builder(this)
+                          .setTitle(forHeadset ? "选择通话耳机（接电话声音走它）" : "选择按键设备（BT001，绝不断开）")
+                          .setItems(items, (dialog, which) -> {
+                              BluetoothDevice d = devs.get(which);
+                              String nm = "";
+                              try { nm = d.getName(); } catch (Exception ignored) {}
+                              if (forHeadset) {
+                                  hsMacEdit.setText(d.getAddress());
+                                  hsNameEdit.setText(nm == null ? "" : nm);
+                              } else {
+                                  macEdit.setText(d.getAddress());
+                                  nameEdit.setText(nm == null ? "" : nm);
+                              }
+                              save();
+                              toast("已选择，请确认已保存");
+                          }).show();
+              }
+          
+              private void testRoute() {
+                  save();
+                  AudioRouter.init(getApplicationContext());
+                  String hsMac = prefs.getString("hsmac", "");
+                  if (hsMac.isEmpty()) { toast("请先选择通话耳机"); return; }
+                  boolean ok = AudioRouter.routeTo(hsMac, prefs.getString("hsname", ""));
+                  statusTv.setText("改道请求: " + (ok ? "已发出 ✔（目标=蓝牙通话 SCO 00:00）" : "失败（暂无蓝牙通话设备）")
+                          + "\n锁定活跃HFP(56s): " + AudioRouter.getLastFocusInfo()
+                          + "\n当前通话设备: " + AudioRouter.currentDevice()
+                          + "\n\n可用设备（蓝牙通话一行显示 00:00:00:00:00:00 属正常）:\n"
+                          + AudioRouter.listCommunicationDevices());
+              }
+          
+              private void testClear() {
+                  AudioRouter.init(getApplicationContext());
+                  AudioRouter.clear();
+                  statusTv.setText("已恢复默认路由\n当前通话设备: " + AudioRouter.currentDevice());
+              }
+          
+              private void listDevices() {
+                  AudioRouter.init(getApplicationContext());
+                  statusTv.setText("可用通话设备:\n" + AudioRouter.listCommunicationDevices()
+                          + "\n当前: " + AudioRouter.currentDevice());
+              }
+          
+              private void listBonded() {
+                  AudioRouter.init(getApplicationContext());
+                  statusTv.setText("【已配对设备：名称 | 真实MAC】\n" + AudioRouter.listBondedDevices()
+                          + "\n把耳机和 BT001 的准确名称填到上面两个「设备名」输入框，名称优先识别。");
+              }
+          
+              private void showDiag() {
+                  AudioRouter.init(getApplicationContext());
+                  SimpleDateFormat f = new SimpleDateFormat("HH:mm:ss", Locale.getDefault());
+                  long lt = prefs.getLong("lastTrigger", 0);
+                  long lr = prefs.getLong("lastRoute", 0);
+                  statusTv.setText("【自动改道诊断】\n"
+                          + "后台守护开关: " + (prefs.getBoolean("auto", false) ? "开" : "关（关着不会自动改道！）") + "\n"
+                          + "服务运行中: " + (BtConnectService.isRunning() ? "是" : "否（清单广播仍可兜底，打开App会自动拉起）") + "\n"
+                          + "服务动态接收器: " + (BtConnectService.isReceiverRegistered() ? "已注册（不依赖清单广播）" : "未注册") + "\n"
+                          + "HFP代理状态: " + AudioRouter.getProxyInfo() + "\n"
+                          + "进程PID: " + android.os.Process.myPid() + " | 已运行 "
+                          + (android.os.SystemClock.elapsedRealtime() / 60000) + "分"
+                          + ((android.os.SystemClock.elapsedRealtime() / 1000) % 60) + "秒（若每次重连后都重启，说明ColorOS杀了进程）\n"
+                          + "收到蓝牙事件次数: " + prefs.getInt("triggerCount", 0) + "\n"
+                          + "门控跳过次数(单设备/耳机未连): " + prefs.getInt("skipCount", 0) + "\n"
+                          + "累计改道次数(应很少): " + prefs.getInt("totalRouteCount", 0) + "\n"
+                          + "最近门控判定: " + prefs.getString("lastGate", "未记录") + "\n"
+                          + "最近事件: " + (lt == 0 ? "无" : f.format(new Date(lt)) + " " + prefs.getString("lastAction", "")) + "\n"
+                          + "最近改道结果: " + (lr == 0 ? "无" : f.format(new Date(lr)) + " " + prefs.getString("lastRouteOk", "")) + "\n"
+                          + "锁定活跃HFP(56s): " + AudioRouter.getLastFocusInfo() + "\n"
+                          + "当前通话设备: " + AudioRouter.currentDevice() + "\n"
+                          + "\n【已配对设备真实MAC（核对56s填对了没）】\n" + AudioRouter.listBondedDevices()
+                          + "\n【通话中测试】拨通电话后点本按钮，「当前通话设备」应显示"
+                          + "『蓝牙通话 | addr=00:00:00:00:00:00』而不是听筒。\n"
+                          + "若来电界面音频按钮显示『BT001』：说明系统把 001 设成活跃 HFP，本版会先把它切回 56s；\n"
+                          + "看上面『锁定活跃HFP(56s)』：成功会显示 Headset.setActiveDevice=true 或 Adapter.setActiveDevice=true；\n"
+                          + "若显示『未找到56s』→ 核对上面已配对设备真实 MAC，或用『选择通话耳机』按钮重选；\n"
+                          + "若显示『失败:...』→ 隐藏 API 被系统拦截，请把原文反馈。\n"
+                          + "v10.5 低频版：零搜索/零连接；指定名称优先；双蓝牙门控；成功8秒去重；失败仅补1次；"
+                          + "HFP代理失败即强制重绑 + 前台服务动态接收器兜底（无心跳链）。\n"
+                          + "『累计改道次数』应很小；若『门控跳过次数』多，说明当时只连了一台设备或 56s 未连。\n"
+                          + "\n【001 重连自动恢复测试】不用打开 App，直接把 BT001 关机再开机，等 10 秒后回来点本按钮：\n"
+                          + "「收到蓝牙事件次数」应增加、「最近改道结果=成功」、且「锁定活跃HFP(56s)」=Headset.setActiveDevice=true；\n"
+                          + "再直接打一通电话，声音应自动走 56s，无需重开『后台守护』。\n"
+                          + "若次数不增 → 系统没给本 App 蓝牙广播权限/后台被限；\n"
+                          + "若最近门控判定=「跳过：56s 的 HFP 未在线」→ 检查耳机名称是否填对、耳机是否已连。");
+              }
+          
+              private void startSvc() {
+                  Intent i = new Intent(this, BtConnectService.class);
+                  if (Build.VERSION.SDK_INT >= 26) startForegroundService(i);
+                  else startService(i);
+                  toast("后台守护已启动");
+              }
+          
+              private void stopSvc() {
+                  stopService(new Intent(this, BtConnectService.class));
+                  toast("已停止");
+              }
+          
+              private boolean hasPerm() {
+                  if (Build.VERSION.SDK_INT >= 31) {
+                      return checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+                              && checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) == PackageManager.PERMISSION_GRANTED;
+                  }
+                  return checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED;
+              }
+          
+              private void requestPermsOnly() {
+                  List<String> list = new ArrayList<>();
+                  if (Build.VERSION.SDK_INT >= 31) {
+                      list.add(Manifest.permission.BLUETOOTH_CONNECT);
+                      list.add(Manifest.permission.BLUETOOTH_SCAN);
+                      list.add(Manifest.permission.READ_PHONE_STATE);
+                  } else {
+                      list.add(Manifest.permission.ACCESS_FINE_LOCATION);
+                      list.add(Manifest.permission.READ_PHONE_STATE);
+                  }
+                  if (Build.VERSION.SDK_INT >= 33) list.add(Manifest.permission.POST_NOTIFICATIONS);
+                  try { requestPermissions(list.toArray(new String[0]), REQ); } catch (Exception ignored) {}
+              }
+          
+              private void requestAll() {
+                  requestPermsOnly();
+                  if (Build.VERSION.SDK_INT >= 26) {
+                      PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                      if (pm != null && !pm.isIgnoringBatteryOptimizations(getPackageName())) {
+                          try {
+                              startActivity(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                                      Uri.parse("package:" + getPackageName())));
+                          } catch (Exception ignored) {}
+                      }
+                  }
+              }
+          
+              private void refresh() {
+                  String mac = prefs.getString("mac", "");
+                  String name = prefs.getString("name", "");
+                  String hsMac = prefs.getString("hsmac", "");
+                  String hsName = prefs.getString("hsname", "");
+                  String key = !mac.isEmpty() ? mac : (!name.isEmpty() ? name : "未设置");
+                  String hs = !hsMac.isEmpty() ? hsMac : (!hsName.isEmpty() ? hsName : "未设置");
+                  statusTv.setText("按键设备(BT001): " + key + "（全程不断开）"
+                          + "\n通话耳机: " + hs + "（通话声音走 SCO 00:00 通道）"
+                          + "\n后台守护: " + (prefs.getBoolean("auto", false) ? "开" : "关")
+                          + "\n模式: v10.5 指定名称优先 + 双蓝牙门控 + 成功8秒去重/失败仅补1次 + HFP代理失败强制重绑 + 前台服务动态接收器；不搜索/不连接/不断开任何设备；先锁56s为活跃HFP再切SCO；无30秒兜底/无心跳；001按键始终可用");
+              }
+          
+              private void toast(String s) { Toast.makeText(this, s, Toast.LENGTH_LONG).show(); }
+          }
+          
+          BTEOF
+          
+          
+          
+          
+          keytool -genkeypair -v -keystore debug.keystore -alias androiddebugkey \
+            -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass android -keypass android \
+            -dname "CN=Android Debug,O=Android,C=US" > /dev/null 2>&1
+
+      - name: Build APK
+        run: |
+          curl -L -o gradle-8.5-bin.zip https://services.gradle.org/distributions/gradle-8.5-bin.zip
+          unzip -q gradle-8.5-bin.zip
+          set +e
+          ./gradle-8.5/bin/gradle assembleRelease --no-daemon 2>&1 | tee build.log
+          STATUS=${PIPESTATUS[0]}
+          set -e
+          if [ "$STATUS" -ne 0 ]; then
+            echo "::error::BUILD FAILED"
+            grep -iE "error:|FAILURE:|Execution failed|What went wrong|Caused by" build.log | head -40 || true
+            exit $STATUS
+          fi
+
+      - name: Collect APK
+        run: |
+          mkdir -p out
+          cp app/build/outputs/apk/release/app-release.apk out/BtAutoConnect-v1.0.apk
+          ls -lh out/
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BtAutoConnect-apk
+          path: out/*.apk
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: btauto-v1.0-${{ github.run_number }}
+          name: BtAutoConnect v1.0
+          files: out/*.apk
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
